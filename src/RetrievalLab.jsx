@@ -1,20 +1,50 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 const RAG_REQUEST_TIMEOUT_MS = Number(import.meta.env.VITE_RAG_REQUEST_TIMEOUT_MS || 420000);
 
 const EXAMPLES = [
-  'Why did Google login fail, and how was it fixed?',
+  'What throughput did the Docling backends achieve on Apple M3 Max?',
   'Which issues are blocked by another issue?',
   '登录回调失败的原因是什么？',
 ];
 
 const AGENT_STAGES = [
   { id: 'plan', label: 'Understand', icon: '01', nodes: ['plan_query'] },
-  { id: 'search', label: 'Search knowledge', icon: '02', nodes: ['execute_tools', 'lexical_retrieve', 'embed_query', 'vector_retrieve', 'fuse_rrf', 'expand_context', 'rerank_results'] },
+  { id: 'search', label: 'Search knowledge', icon: '02', nodes: ['execute_tools', 'retrieval_cache', 'lexical_retrieve', 'embed_query', 'vector_retrieve', 'fuse_rrf', 'expand_context', 'rerank_results'] },
   { id: 'evidence', label: 'Select evidence', icon: '03', nodes: ['merge_evidence', 'rerank_evidence', 'grade_evidence'] },
   { id: 'answer', label: 'Compose answer', icon: '04', nodes: ['generate_answer'] },
   { id: 'verify', label: 'Verify answer', icon: '05', nodes: ['grade_answer', 'insufficient'] },
 ];
+
+const LIVE_STAGES = {
+  decide_action: 'plan', plan: 'plan', execute_tools: 'search',
+  merge_evidence: 'evidence', rerank_evidence: 'evidence', grade_evidence: 'evidence',
+  generate: 'answer', grade_answer: 'verify', insufficient: 'verify',
+};
+
+async function readAnswer(response, onProgress) {
+  if (!response.headers.get('content-type')?.includes('application/x-ndjson')) return response.json();
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('The answer stream ended before a result arrived.');
+      buffer += value;
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type === 'progress') onProgress(event);
+        if (event.type === 'error') throw new Error(event.detail);
+        if (event.type === 'result') return event.data;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
 
 function stageSummary(stage, steps) {
   const matching = steps.filter((step) => stage.nodes.includes(step.node));
@@ -72,6 +102,10 @@ function GroundedAnswer({ response }) {
   const [showSources, setShowSources] = useState(false);
   const citationById = new Map(response.citations.map((item) => [item.id, item]));
   const evidenceOnly = response.generation.status === 'evidence_only';
+  if (response.generation.status === 'direct_reply') return <article className="grounded-answer-card">
+    <span className="eyebrow">COMMONPLAN · NO KNOWLEDGE SEARCH</span>
+    <p className="grounded-empty">{response.answer}</p>
+  </article>;
   return <article className="grounded-answer-card">
     <header>
       <div><span className="eyebrow">{evidenceOnly ? 'EVIDENCE PREVIEW' : 'GROUNDED ANSWER'}</span><h3>{evidenceOnly ? 'Retrieved evidence only' : response.generation.insufficient_evidence ? 'Not enough evidence' : 'Answer from your workspace'}</h3></div>
@@ -150,6 +184,9 @@ export default function RetrievalLab({ request, workspaceId, teams, onStatus }) 
   const [loadingAction, setLoadingAction] = useState('');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [requestError, setRequestError] = useState('');
+  const [progress, setProgress] = useState([]);
+  const pending = useRef(null);
+  useEffect(() => () => pending.current?.abort(), []);
 
   useEffect(() => {
     if (!loadingAction) {
@@ -178,7 +215,14 @@ export default function RetrievalLab({ request, workspaceId, teams, onStatus }) 
 
   async function run(event, mode = 'answer') {
     event?.preventDefault();
-    if (!query.trim()) return;
+    if (!query.trim() || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const timeoutMs = mode === 'answer' ? RAG_REQUEST_TIMEOUT_MS : 120000;
+    const timer = window.setTimeout(() => controller.abort('timeout'), timeoutMs);
+    setProgress([]);
+    setAnswer(null);
+    setResult(null);
     setLoadingAction(mode);
     setRequestError('');
     onStatus('');
@@ -186,7 +230,12 @@ export default function RetrievalLab({ request, workspaceId, teams, onStatus }) 
       const endpoint = mode === 'answer' ? 'answer' : 'hybrid-search';
       const payload = await request(`/api/v1/workspaces/${workspaceId}/retrieval/${endpoint}`, {
         method: 'POST',
-        timeoutMs: mode === 'answer' ? RAG_REQUEST_TIMEOUT_MS : 120000,
+        timeoutMs,
+        signal: controller.signal,
+        ...(mode === 'answer' ? {
+          headers: { Accept: 'application/x-ndjson' },
+          readResponse: (response) => readAnswer(response, (item) => setProgress((events) => [...events, item])),
+        } : {}),
         body: JSON.stringify({
           query: query.trim(),
           team_ids: selectedTeams.length ? selectedTeams : null,
@@ -201,21 +250,24 @@ export default function RetrievalLab({ request, workspaceId, teams, onStatus }) 
       setAnswer(mode === 'answer' ? payload : null);
       setChannel('fused');
     } catch (error) {
-      const message = error.message || 'The retrieval request failed.';
+      if (controller.signal.aborted && controller.signal.reason !== 'timeout') return;
+      const message = controller.signal.aborted ? 'The request took too long. Please try again.' : error.message || 'The retrieval request failed.';
       setRequestError(message);
       onStatus(message);
     } finally {
+      window.clearTimeout(timer);
+      pending.current = null;
       setLoadingAction('');
     }
   }
 
   const timing = result?.pipeline?.timings_ms || {};
   const answerButtonLabel = loadingAction === 'answer'
-    ? (elapsedSeconds >= 10 ? `Starting model… ${elapsedSeconds}s` : 'Answering…')
+    ? 'Answering…'
     : 'Ask with citations';
   return <section className="retrieval-lab">
     <div className="retrieval-hero">
-      <div><span className="eyebrow">KNOWLEDGE · R5</span><h2>Ask CommonPlan</h2><p>Ask a question, follow the agent's completed workflow, and verify every grounded claim.</p></div>
+      <div><span className="eyebrow">KNOWLEDGE · R5</span><h2>Ask CommonPlan</h2><p>Follow the agent as it works, then inspect the evidence behind its answer.</p></div>
       <div className="retrieval-stage"><span>01 Plan</span><i /><span>02 Search</span><i /><span>03 Rerank</span><i /><span>04 Answer</span><i /><span>05 Verify</span></div>
     </div>
 
@@ -224,9 +276,22 @@ export default function RetrievalLab({ request, workspaceId, teams, onStatus }) 
       <div className="retrieval-examples"><span>Try</span>{EXAMPLES.map((example) => <button type="button" key={example} onClick={() => setQuery(example)}>{example}</button>)}</div>
     </form>
 
-    {loadingAction === 'answer' && <div className="retrieval-request-state" role="status" aria-live="polite">
+    {loadingAction === 'answer' && <div className="retrieval-request-state">
       <span className="spinner" aria-hidden="true" />
-      <div><strong>{elapsedSeconds < 10 ? 'Planning and searching your knowledge…' : 'The agent is building and checking the answer…'}</strong><small>{elapsedSeconds < 10 ? 'Only workspace and team knowledge you can access will be searched.' : `This first version replays detailed activity after completion. A cold model may take several minutes. ${elapsedSeconds}s elapsed.`}</small></div>
+      <div><strong role="status">{AGENT_STAGES.find((stage) => stage.id === LIVE_STAGES[progress.at(-1)?.node])?.label || 'Waiting for the server'}</strong>
+        <small>{elapsedSeconds}s elapsed</small>
+        {progress.at(-1)?.steps?.some((step) => step.node === 'retrieval_cache') && <small>{
+          progress.at(-1).steps.filter((step) => step.node === 'retrieval_cache').map((step) => (
+            step.decision === 'hit' ? 'Reused an earlier search' : 'Searched for fresh evidence'
+          )).join(' · ')
+        }</small>}
+        <ol className="retrieval-live-stages" aria-label="Live agent progress">{AGENT_STAGES.map((stage) => {
+          const event = progress.findLast((item) => LIVE_STAGES[item.node] === stage.id);
+          const active = event === progress.at(-1) && event?.state === 'running';
+          return <li key={stage.id} data-state={active ? 'active' : event ? 'visited' : 'pending'} aria-current={active ? 'step' : undefined}>{stage.label}</li>;
+        })}</ol>
+      </div>
+      <button type="button" className="secondary" onClick={() => pending.current?.abort()}>Stop waiting</button>
     </div>}
     {requestError && <div className="retrieval-request-error" role="alert"><strong>Answer request failed</strong><span>{requestError}</span></div>}
 
@@ -236,7 +301,7 @@ export default function RetrievalLab({ request, workspaceId, teams, onStatus }) 
       <label className="retrieval-parent-toggle"><input type="checkbox" checked={includeParent} onChange={(event) => setIncludeParent(event.target.checked)} /><span><strong>Parent page</strong><small>Include the full source page</small></span></label>
     </div>
 
-    {!result ? <div className="retrieval-welcome"><div className="retrieval-orbit"><span>R</span></div><h3>Ask with verifiable evidence</h3><p>Generate a citation-bound answer or inspect semantic, keyword, fusion, and context stages independently.</p></div> : <>
+    {answer?.generation.status === 'direct_reply' ? <GroundedAnswer response={answer} /> : !result ? !loadingAction && <div className="retrieval-welcome"><div className="retrieval-orbit"><span>R</span></div><h3>Ask with verifiable evidence</h3><p>Generate a citation-bound answer or inspect semantic, keyword, fusion, and context stages independently.</p></div> : <>
       {answer && <GroundedAnswer response={answer} />}
       <div className="retrieval-run-summary">
         <div><span>Total</span><strong>{timing.total ?? 0}<small>ms</small></strong></div>

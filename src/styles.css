@@ -123,6 +123,11 @@
 .attachment-drop-overlay span { color: #73768a; font-size: 12px; }
 
 /* Retrieval Lab */
+.retrieval-live-stages { display: flex; flex-wrap: wrap; gap: .4rem; padding: 0; margin: .6rem 0 0; list-style: none; }
+.retrieval-live-stages li { padding: .2rem .55rem; border: 1px solid currentColor; border-radius: 1rem; font-size: .75rem; opacity: .6; }
+.retrieval-live-stages li[data-state="active"] { opacity: 1; font-weight: 700; color: #514aca; }
+.retrieval-live-stages li[data-state="visited"]::before { content: '✓ '; }
+.retrieval-request-state > button { margin-inline-start: auto; align-self: flex-start; }
 .retrieval-lab { max-width: 1120px; margin: 20px auto; display: grid; gap: 16px; }
 .retrieval-hero { min-height: 126px; display: flex; align-items: center; justify-content: space-between; gap: 28px; padding: 24px 26px; border: 1px solid #e1e1ec; border-radius: 16px; background: radial-gradient(circle at 88% 12%, rgba(94, 92, 230, .16), transparent 31%), linear-gradient(135deg, #fff, #fafaff); box-shadow: var(--shadow-panel); }
 .retrieval-hero h2 { margin: 6px 0 7px; font-size: 25px; letter-spacing: -.035em; }

@@ -127,3 +127,46 @@ test('Retrieval Lab clears the answering state and shows provider failures', asy
   await expect(page.getByRole('button', { name: 'Ask with citations' })).toBeEnabled();
   await expect(page.getByText('Retrieving and grading evidence…')).toHaveCount(0);
 });
+
+test('Retrieval Lab renders actual progress before the final result', async ({ page }) => {
+  await page.route('**/auth/refresh', (route) => route.fulfill({ json: { access_token: 'test-access-token' } }));
+  await page.route('**/auth/google/status', (route) => route.fulfill({ json: { configured: false } }));
+  await page.route('**/users/me', (route) => route.fulfill({ json: { id: 1, name: 'Tester' } }));
+  await page.route('**/api/v1/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/workspaces')) return route.fulfill({ json: [{ id: 'workspace-1', name: 'Demo', my_role: 'owner' }] });
+    if (path.endsWith('/teams')) return route.fulfill({ json: [{ id: 'team-1', name: 'Core', issue_prefix: 'CORE' }] });
+    return route.fulfill({ json: [] });
+  });
+  await page.addInitScript(() => {
+    const fetchOriginal = window.fetch.bind(window);
+    window.fetch = (input, options) => {
+      if (!String(input).endsWith('/retrieval/answer')) return fetchOriginal(input, options);
+      if (options.headers.Accept !== 'application/x-ndjson') throw new Error('Missing stream negotiation');
+      return Promise.resolve(new Response(new ReadableStream({
+        start(controller) {
+          const emit = (event) => controller.enqueue(new TextEncoder().encode(JSON.stringify(event) + '\n'));
+          emit({ type: 'progress', node: 'execute_tools', state: 'running', steps: [] });
+          window.finishAnswer = () => {
+            emit({ type: 'result', data: {
+              answer: 'Hi! Ask me about your workspace.',
+              generation: { status: 'direct_reply' },
+              citations: [],
+            } });
+            controller.close();
+          };
+        },
+      }), { headers: { 'Content-Type': 'application/x-ndjson' } }));
+    };
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Retrieval Lab' }).click();
+  await page.getByPlaceholder(/Ask about issues/).fill('hello');
+  await page.getByRole('button', { name: 'Ask with citations' }).click();
+  await expect(page.locator('[aria-current="step"]')).toHaveText('Search knowledge');
+  await expect(page.getByText('Hi! Ask me about your workspace.')).not.toBeVisible();
+  await page.evaluate(() => window.finishAnswer());
+  await expect(page.getByText('Hi! Ask me about your workspace.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Ask with citations' })).toBeEnabled();
+});

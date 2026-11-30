@@ -13,7 +13,8 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_M
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    return await fetch(url, { ...options, signal });
   } catch (error) {
     if (error.name === 'AbortError') throw new Error('The server took too long to respond. Please try again.');
     throw error;
@@ -147,7 +148,7 @@ function App() {
   const [busy, setBusy] = useState(false);
 
   async function request(path, options = {}, allowRefresh = true) {
-    const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options;
+    const { timeoutMs = REQUEST_TIMEOUT_MS, readResponse, ...fetchOptions } = options;
     const hasJsonBody = fetchOptions.body !== undefined && fetchOptions.body !== null;
     const response = await fetchWithTimeout(`${API_BASE_URL}${path}`, {
       ...fetchOptions,
@@ -174,6 +175,7 @@ function App() {
       throw requestError;
     }
     if (response.status === 204) return null;
+    if (readResponse) return readResponse(response);
     return response.json();
   }
 
@@ -1197,7 +1199,7 @@ function App() {
   const workspaceSections = new Set(workspaceNavItems.map((item) => item.name));
 
   function planningContent() {
-    if (section === 'Retrieval Lab') return <RetrievalLab request={request} workspaceId={workspaceId} teams={teams} onStatus={setStatus} />;
+    if (section === 'Retrieval Lab') return <RetrievalLab key={workspaceId} request={request} workspaceId={workspaceId} teams={teams} onStatus={setStatus} />;
     if (section === 'Overview') return (
       <section className="overview">
         <div className="hero-card"><div><span className="team-icon large">{selectedTeam.issue_prefix.slice(0, 1)}</span><h2>{selectedTeam.name}</h2><p>{selectedTeam.description || 'A focused space for this team’s projects, cycles, and issues.'}</p></div><span className="prefix-chip">{selectedTeam.issue_prefix}</span></div>
